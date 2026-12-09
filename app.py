@@ -1,19 +1,20 @@
-"""Prototipo de restauración de fotos con IA (Gradio).
+"""Prototipo de restauración de fotos con IA (Gradio + spandrel).
 
 Herramientas:
   1. Reparar: pinta sobre arañazos o manchas y LaMa los rellena.
-  2. Mejorar: restaura rostros (GFPGAN) y sube resolución (Real-ESRGAN),
-     con control de intensidad para no perder el carácter de la foto original.
+  2. Mejorar y ampliar: Real-ESRGAN sube resolución y limpia la imagen,
+     con control de intensidad (mezcla con el original).
 """
 
-import cv2
 import gradio as gr
 import numpy as np
 import torch
 from PIL import Image
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-HALF = DEVICE == "cuda"
+MAX_SIDE = 1200  # límite del lado mayor de entrada, para no agotar la memoria
+
+ESRGAN_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
 
 _models = {}
 
@@ -22,30 +23,29 @@ _models = {}
 
 def get_lama():
     if "lama" not in _models:
-        from simple_lama_inpainting import SimpleLama
+        try:
+            from simple_lama_inpainting import SimpleLama
+        except ImportError as e:
+            raise gr.Error(
+                "Falta simple-lama-inpainting. Instálalo con: "
+                "pip install --no-deps simple-lama-inpainting fire"
+            ) from e
         _models["lama"] = SimpleLama()
     return _models["lama"]
 
 
-def get_enhancer(scale):
-    key = f"enh{scale}"
-    if key not in _models:
-        from basicsr.archs.rrdbnet_arch import RRDBNet
-        from gfpgan import GFPGANer
-        from realesrgan import RealESRGANer
-
-        rrdb = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64,
-                       num_block=23, num_grow_ch=32, scale=4)
-        bg = RealESRGANer(
-            scale=4,
-            model_path="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
-            model=rrdb, tile=400, tile_pad=10, pre_pad=0, half=HALF,
-        )
-        _models[key] = GFPGANer(
-            model_path="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.3.pth",
-            upscale=scale, arch="clean", channel_multiplier=2, bg_upsampler=bg,
-        )
-    return _models[key]
+def get_esrgan():
+    if "esrgan" not in _models:
+        from spandrel import ModelLoader
+        state = torch.hub.load_state_dict_from_url(ESRGAN_URL, map_location="cpu", progress=True)
+        if "params_ema" in state:
+            state = state["params_ema"]
+        elif "params" in state:
+            state = state["params"]
+        model = ModelLoader().load_from_state_dict(state)
+        model.to(DEVICE).eval()
+        _models["esrgan"] = model
+    return _models["esrgan"]
 
 
 # ---------- Utilidades ----------
@@ -54,6 +54,34 @@ def blend(original, result, strength):
     """Mezcla resultado y original (edición no destructiva)."""
     original = original.resize(result.size, Image.LANCZOS)
     return Image.blend(original, result, strength)
+
+
+def limit_size(img):
+    w, h = img.size
+    m = max(w, h)
+    if m <= MAX_SIDE:
+        return img
+    k = MAX_SIDE / m
+    return img.resize((int(w * k), int(h * k)), Image.LANCZOS)
+
+
+def run_tiled(model, tensor, tile=256, pad=16):
+    """Procesa la imagen por bloques para ahorrar memoria de GPU."""
+    scale = model.scale
+    _, _, h, w = tensor.shape
+    out = torch.zeros(1, 3, h * scale, w * scale)
+    for y in range(0, h, tile):
+        for x in range(0, w, tile):
+            y1, x1 = min(y + tile, h), min(x + tile, w)
+            py0, py1 = max(y - pad, 0), min(y1 + pad, h)
+            px0, px1 = max(x - pad, 0), min(x1 + pad, w)
+            patch = tensor[:, :, py0:py1, px0:px1].to(DEVICE)
+            with torch.no_grad():
+                o = model(patch).cpu()
+            oy0, ox0 = (y - py0) * scale, (x - px0) * scale
+            out[:, :, y * scale:y1 * scale, x * scale:x1 * scale] = \
+                o[:, :, oy0:oy0 + (y1 - y) * scale, ox0:ox0 + (x1 - x) * scale]
+    return out
 
 
 def mask_from_editor(editor_value):
@@ -83,29 +111,31 @@ def repair(editor_value, strength):
     return base, blend(base, result, strength)
 
 
-def enhance(image, scale, face_weight, strength):
+def enhance(image, strength):
     if image is None:
         raise gr.Error("Sube una imagen primero.")
-    pil = Image.fromarray(image).convert("RGB")
-    bgr = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
-    _, _, out = get_enhancer(int(scale)).enhance(
-        bgr, has_aligned=False, only_center_face=False,
-        paste_back=True, weight=face_weight,
-    )
-    result = Image.fromarray(cv2.cvtColor(out, cv2.COLOR_BGR2RGB))
+    pil = limit_size(Image.fromarray(image).convert("RGB"))
+    model = get_esrgan()
+    arr = np.asarray(pil).astype(np.float32) / 255.0
+    tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
+    out = run_tiled(model, tensor)
+    out = out.squeeze(0).permute(1, 2, 0).clamp(0, 1).numpy()
+    result = Image.fromarray((out * 255).round().astype(np.uint8))
     return pil, blend(pil, result, strength)
 
 
 # ---------- Interfaz ----------
 
 with gr.Blocks(title="Restaurador de fotos") as demo:
-    gr.Markdown("# Restaurador de fotos con IA\nPrototipo: reparar, mejorar rostros y subir resolución.")
+    gr.Markdown("# Restaurador de fotos con IA\nPrototipo: reparar daños y mejorar/ampliar.")
 
     with gr.Tab("Reparar daños"):
         editor = gr.ImageEditor(
             label="Pinta sobre arañazos o manchas",
-            type="numpy", brush=gr.Brush(default_size=15, colors=["#ffffff"], color_mode="fixed"),
-            sources=["upload"], transforms=[],
+            type="numpy",
+            brush=gr.Brush(default_size=15, colors=["#ffffff"], color_mode="fixed"),
+            sources=["upload"],
+            transforms=[],
         )
         s1 = gr.Slider(0, 1, value=1.0, step=0.05, label="Intensidad")
         b1 = gr.Button("Reparar", variant="primary")
@@ -114,18 +144,14 @@ with gr.Blocks(title="Restaurador de fotos") as demo:
             o1b = gr.Image(label="Después")
         b1.click(repair, [editor, s1], [o1a, o1b])
 
-    with gr.Tab("Mejorar y ampliar"):
+    with gr.Tab("Mejorar y ampliar (x4)"):
         inp = gr.Image(label="Foto", type="numpy")
-        with gr.Row():
-            scale = gr.Radio([2, 4], value=2, label="Ampliación (x)")
-            fw = gr.Slider(0, 1, value=0.5, step=0.05,
-                           label="Fidelidad del rostro (0 = más restaurado, 1 = más fiel al original)")
-            s2 = gr.Slider(0, 1, value=1.0, step=0.05, label="Intensidad global")
+        s2 = gr.Slider(0, 1, value=1.0, step=0.05, label="Intensidad")
         b2 = gr.Button("Mejorar", variant="primary")
         with gr.Row():
             o2a = gr.Image(label="Antes")
             o2b = gr.Image(label="Después")
-        b2.click(enhance, [inp, scale, fw, s2], [o2a, o2b])
+        b2.click(enhance, [inp, s2], [o2a, o2b])
 
 if __name__ == "__main__":
     demo.launch(share=True)

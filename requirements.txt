@@ -2,10 +2,5 @@ torch
 torchvision
 gradio>=4.0
 numpy
-opencv-python
 pillow
-basicsr
-facexlib
-gfpgan
-realesrgan
-simple-lama-inpainting
+spandrel

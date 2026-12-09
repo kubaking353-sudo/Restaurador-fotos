@@ -1,41 +1,41 @@
 # Restaurador de fotos con IA (prototipo)
 
-## Ejecutar en Google Colab (recomendado, GPU gratis)
+Herramientas: reparar daños con pincel (LaMa) y mejorar/ampliar x4 (Real-ESRGAN, cargado con spandrel).
 
-1. Runtime > Change runtime type > GPU.
-2. Sube `app.py` y `requirements.txt`.
-3. En una celda:
+## Ejecutar en Google Colab (GPU gratis)
+
+1. Entorno de ejecución > Cambiar tipo de entorno > GPU T4.
+2. En una celda:
 
 ```
+%cd /content
+!rm -rf restaurador-fotos
+!git clone https://github.com/TU-USUARIO/restaurador-fotos
+%cd restaurador-fotos
 !pip install -r requirements.txt
+!pip install --no-deps simple-lama-inpainting
+!pip install fire
+```
+
+3. En otra celda:
+
+```
 !python app.py
 ```
 
-Para obtener un enlace público, cambia la última línea de `app.py` a `demo.launch(share=True)`.
+Busca en la salida el enlace que termina en `gradio.live` y ábrelo.
 
-## Ejecutar en local
+## Notas
 
-```
-python -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-python app.py
-```
-
-Abre http://127.0.0.1:7860. Sin GPU funciona, pero es lento.
-
-## Problemas conocidos
-
-- Error `No module named 'torchvision.transforms.functional_tensor'`: basicsr usa
-  una ruta antigua de torchvision. Solución: editar `degradations.py` dentro de
-  basicsr y cambiar `functional_tensor` por `functional`, o usar torchvision < 0.17.
 - Los pesos de los modelos se descargan solos la primera vez que usas cada herramienta.
+- La imagen de entrada se reduce a 1200 px de lado mayor para no agotar la memoria.
+- Si falla la instalación de LaMa, la pestaña "Mejorar y ampliar" sigue funcionando.
 
 ## Siguientes pasos
 
-- Añadir colorización y reducción de ruido como pestañas nuevas.
-- Mover el procesamiento a una API (FastAPI) con GPU en la nube.
-- Guardar historial de ediciones para deshacer y rehacer.
+- Restauración de rostros (GFPGAN o CodeFormer) con spandrel.
+- Colorización y reducción de ruido.
+- Mover el procesamiento a una API con GPU en la nube.
 
 ## Licencias
 
