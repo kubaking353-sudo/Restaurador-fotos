@@ -128,4 +128,4 @@ with gr.Blocks(title="Restaurador de fotos") as demo:
         b2.click(enhance, [inp, scale, fw, s2], [o2a, o2b])
 
 if __name__ == "__main__":
-    demo.launch()
+    demo.launch(share=True)
